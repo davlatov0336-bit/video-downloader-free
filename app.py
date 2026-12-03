@@ -1,20 +1,125 @@
 
-from flask import Flask, request, send_file
-from urllib.parse import urlparse
-import yt_dlp
+import os
+import re
+import json
+import hashlib
 import tempfile
 import shutil
-import os
+import threading
+import urllib.request
+from urllib.parse import urlparse
+
+import requests
+import yt_dlp
+from flask import Flask, request, send_file
 
 app = Flask(__name__)
 
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+WEBHOOK_SECRET = hashlib.sha256(TOKEN.encode()).hexdigest()[:40] if TOKEN else ""
+
 ALLOWED_HOSTS = {
-    "tiktok.com", "www.tiktok.com",
-    "vm.tiktok.com", "vt.tiktok.com",
+    "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
     "instagram.com", "www.instagram.com",
-    "youtube.com", "www.youtube.com",
-    "m.youtube.com", "youtu.be"
+    "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"
 }
+
+def valid_url(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme in ("http", "https") and host in ALLOWED_HOSTS
+
+def download_video(url, folder, max_size=None):
+    options = {
+        "format": "best[ext=mp4]/best",
+        "outtmpl": os.path.join(folder, "video.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 2,
+    }
+    if max_size:
+        options["max_filesize"] = max_size
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        ydl.download([url])
+
+    files = [
+        f for f in os.listdir(folder)
+        if os.path.isfile(os.path.join(folder, f))
+    ]
+    if not files:
+        raise Exception("Видео не найдено")
+
+    return os.path.join(folder, files[0])
+
+def telegram_api(method, data=None, files=None):
+    return requests.post(
+        f"https://api.telegram.org/bot{TOKEN}/{method}",
+        data=data,
+        files=files,
+        timeout=300
+    )
+
+def send_message(chat_id, message):
+    telegram_api("sendMessage", {
+        "chat_id": chat_id,
+        "text": message
+    })
+
+def process_telegram_update(update):
+    try:
+        message = update.get("message") or update.get("edited_message")
+        if not message:
+            return
+
+        chat_id = message["chat"]["id"]
+        text = message.get("text", "").strip()
+
+        if text.startswith("/start"):
+            send_message(
+                chat_id,
+                "Привет! 👋\nОтправь ссылку на публичное видео из TikTok или Instagram. Я попробую скачать его и отправить тебе."
+            )
+            return
+
+        match = re.search(r"https?://\S+", text)
+        if not match:
+            send_message(chat_id, "Отправь мне ссылку на видео.")
+            return
+
+        url = match.group(0).rstrip(".,!?)]}")
+        if not valid_url(url):
+            send_message(chat_id, "Пока поддерживаются TikTok и Instagram. YouTube временно настраивается.")
+            return
+
+        send_message(chat_id, "⏳ Скачиваю видео. Подожди немного...")
+
+        folder = tempfile.mkdtemp()
+        try:
+            path = download_video(url, folder, 49 * 1024 * 1024)
+
+            with open(path, "rb") as video:
+                method = "sendVideo" if path.lower().endswith(".mp4") else "sendDocument"
+                result = telegram_api(
+                    method,
+                    data={"chat_id": chat_id},
+                    files={"video" if method == "sendVideo" else "document": video}
+                )
+
+            if not result.ok or not result.json().get("ok"):
+                send_message(chat_id, "Не удалось отправить файл. Возможно, видео слишком большое.")
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    except Exception as error:
+        print("TELEGRAM ERROR:", repr(error))
+        try:
+            if message:
+                send_message(message["chat"]["id"], "Не удалось скачать это видео. Попробуй другую публичную ссылку.")
+        except Exception:
+            pass
 
 @app.route("/", methods=["GET"])
 def home():
@@ -26,36 +131,20 @@ def home():
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Video Downloader Free</title>
     <style>
-    body {
-        background:#101827;
-        color:white;
-        text-align:center;
-        font-family:Arial;
-        padding:40px 15px;
-    }
-    input {
-        padding:15px;
-        width:90%;
-        max-width:400px;
-    }
-    button {
-        padding:15px 30px;
-        background:#0284c7;
-        color:white;
-        border:0;
-        margin-top:15px;
-    }
+    body {background:#101827;color:white;text-align:center;font-family:Arial;padding:40px 15px}
+    input {padding:15px;width:90%;max-width:400px}
+    button {padding:15px 30px;background:#0284c7;color:white;border:0;margin-top:15px}
     </style>
     </head>
     <body>
     <h1>Video Downloader Free</h1>
     <p>TikTok • Instagram • YouTube</p>
     <form action="/download" method="POST">
-    <input name="url" type="url"
-    placeholder="Вставьте ссылку на видео" required>
+    <input name="url" type="url" placeholder="Вставьте ссылку на видео" required>
     <br>
     <button type="submit">Скачать видео</button>
     </form>
+    <p>Наш Telegram-бот: @VideoDownloaderFree2026Bot</p>
     </body>
     </html>
     """
@@ -63,57 +152,64 @@ def home():
 @app.route("/download", methods=["POST"])
 def download():
     url = request.form.get("url", "").strip()
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-
-    if parsed.scheme not in ("http", "https") or host not in ALLOWED_HOSTS:
+    if not valid_url(url):
         return "Неподдерживаемая ссылка."
 
     folder = tempfile.mkdtemp()
+    try:
+        path = download_video(url, folder, 100 * 1024 * 1024)
+        response = send_file(path, as_attachment=True, download_name=os.path.basename(path))
+        response.call_on_close(lambda: shutil.rmtree(folder, ignore_errors=True))
+        return response
+    except Exception as error:
+        print("WEBSITE DOWNLOAD ERROR:", repr(error))
+        shutil.rmtree(folder, ignore_errors=True)
+        return "Не удалось скачать видео. Попробуйте другую публичную ссылку."
+
+@app.route("/telegram-webhook", methods=["POST"])
+def telegram_webhook():
+    if not WEBHOOK_SECRET:
+        return "Bot token missing", 503
+
+    supplied_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if supplied_secret != WEBHOOK_SECRET:
+        return "Forbidden", 403
+
+    update = request.get_json(silent=True) or {}
+    threading.Thread(
+        target=process_telegram_update,
+        args=(update,),
+        daemon=True
+    ).start()
+
+    return "OK", 200
+
+def register_webhook():
+    if not TOKEN or not BASE_URL:
+        print("Telegram webhook not configured: missing token or Render URL")
+        return
+
+    payload = json.dumps({
+        "url": BASE_URL + "/telegram-webhook",
+        "secret_token": WEBHOOK_SECRET,
+        "allowed_updates": ["message"]
+    }).encode()
+
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TOKEN}/setWebhook",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
 
     try:
-        options = {
-            "format": "best[ext=mp4]/best",
-            "outtmpl": os.path.join(folder, "video.%(ext)s"),
-            "noplaylist": True,
-            "max_filesize": 100 * 1024 * 1024,
-            "quiet": False,
-            "no_warnings": False,
-            "verbose": True,
-            "extractor_retries": 2,
-            "retries": 2
-        }
+        with urllib.request.urlopen(req, timeout=20) as response:
+            print("TELEGRAM WEBHOOK:", response.read().decode())
+    except Exception as error:
+        print("WEBHOOK SETUP ERROR:", repr(error))
 
-        with yt_dlp.YoutubeDL(options) as ydl:
-            ydl.download([url])
-
-        files = [
-            f for f in os.listdir(folder)
-            if os.path.isfile(os.path.join(folder, f))
-        ]
-
-        if not files:
-            raise Exception("Видео не найдено")
-
-        path = os.path.join(folder, files[0])
-
-        response = send_file(
-            path,
-            as_attachment=True,
-            download_name=files[0]
-        )
-
-        response.call_on_close(
-            lambda: shutil.rmtree(folder, ignore_errors=True)
-        )
-
-        return response
-
-    except Exception as e:
-        print("DOWNLOAD ERROR:", repr(e))
-        shutil.rmtree(folder, ignore_errors=True)
-        return "Не удалось скачать видео. Подробности доступны в логах Render."
+register_webhook()
 
 if __name__ == "__main__":
     app.run()
-    
+            
