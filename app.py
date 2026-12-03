@@ -1,3 +1,4 @@
+
 from flask import Flask, request, send_file
 from urllib.parse import urlparse
 import yt_dlp
@@ -8,9 +9,11 @@ import os
 app = Flask(__name__)
 
 ALLOWED_HOSTS = {
-    "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
+    "tiktok.com", "www.tiktok.com",
+    "vm.tiktok.com", "vt.tiktok.com",
     "instagram.com", "www.instagram.com",
-    "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"
+    "youtube.com", "www.youtube.com",
+    "m.youtube.com", "youtu.be"
 }
 
 @app.route("/", methods=["GET"])
@@ -23,11 +26,25 @@ def home():
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Video Downloader Free</title>
     <style>
-    body {background:#101827;color:white;text-align:center;
-    font-family:Arial;padding:40px}
-    input {padding:15px;width:90%;max-width:400px}
-    button {padding:15px 30px;background:#0284c7;
-    color:white;border:0;margin-top:15px}
+    body {
+        background:#101827;
+        color:white;
+        text-align:center;
+        font-family:Arial;
+        padding:40px 15px;
+    }
+    input {
+        padding:15px;
+        width:90%;
+        max-width:400px;
+    }
+    button {
+        padding:15px 30px;
+        background:#0284c7;
+        color:white;
+        border:0;
+        margin-top:15px;
+    }
     </style>
     </head>
     <body>
@@ -60,8 +77,11 @@ def download():
             "outtmpl": os.path.join(folder, "video.%(ext)s"),
             "noplaylist": True,
             "max_filesize": 100 * 1024 * 1024,
-            "quiet": True,
-            "no_warnings": True
+            "quiet": False,
+            "no_warnings": False,
+            "verbose": True,
+            "extractor_retries": 2,
+            "retries": 2
         }
 
         with yt_dlp.YoutubeDL(options) as ydl:
@@ -89,9 +109,11 @@ def download():
 
         return response
 
-    except Exception:
+    except Exception as e:
+        print("DOWNLOAD ERROR:", repr(e))
         shutil.rmtree(folder, ignore_errors=True)
-        return "Не удалось скачать видео. Попробуйте другую публичную ссылку."
+        return "Не удалось скачать видео. Подробности доступны в логах Render."
 
 if __name__ == "__main__":
     app.run()
+    
