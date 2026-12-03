@@ -1,28 +1,28 @@
-from flask import Flask, request
+from flask import Flask, request, send_file
+import yt_dlp
+import tempfile
+import shutil
+import os
+from urllib.parse import urlparse
+from flask import after_this_request
 
 app = Flask(__name__)
 
 @app.route("/")
 def home():
     return """
-    <!DOCTYPE html>
     <html lang="ru">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>Video Downloader Free</title>
-        <link rel="stylesheet" href="/static/style.css">
-    </head>
-    <body>
-        <div class="container">
-            <h1>Video Downloader Free</h1>
-            <p>Скачивание видео из TikTok, Instagram и YouTube</p>
-            <form action="/download" method="POST">
-                <input type="url" name="url"
-                placeholder="Вставьте ссылку на видео" required>
-                <button type="submit">Скачать видео</button>
-            </form>
-        </div>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Video Downloader Free</title>
+    <body style="background:#101827;color:white;text-align:center;font-family:Arial;padding:40px">
+    <h1>Video Downloader Free</h1>
+    <p>TikTok, Instagram и YouTube</p>
+    <form action="/download" method="POST">
+    <input name="url" type="url" placeholder="Вставьте ссылку" required style="padding:15px;width:90%;max-width:400px">
+    <br><br>
+    <button style="padding:15px 30px">Скачать видео</button>
+    </form>
     </body>
     </html>
     """
@@ -30,14 +30,36 @@ def home():
 @app.route("/download", methods=["POST"])
 def download():
     url = request.form.get("url", "").strip()
+    host = urlparse(url).hostname or ""
 
-    if "tiktok.com" in url:
-        return "Ссылка TikTok принята. Скачивание пока не подключено."
-    elif "instagram.com" in url:
-        return "Instagram пока не подключён."
-    elif "youtube.com" in url or "youtu.be" in url:
-        return "YouTube пока не подключён."
-    return "Неподдерживаемая ссылка."
+    if host not in ("tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"):
+        return "Пока поддерживается только TikTok."
 
-if __name__ == "__main__":
-    app.run()
+    folder = tempfile.mkdtemp()
+
+    try:
+        options = {
+            "format": "best[ext=mp4]/best",
+            "outtmpl": os.path.join(folder, "video.%(ext)s"),
+            "noplaylist": True,
+            "max_filesize": 100 * 1024 * 1024
+        }
+
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=True)
+            path = ydl.prepare_filename(info)
+
+        if not os.path.exists(path):
+            raise Exception("Файл не найден")
+
+        @after_this_request
+        def cleanup(response):
+            response.call_on_close(lambda: shutil.rmtree(folder, ignore_errors=True))
+            return response
+
+        return send_file(path, as_attachment=True,
+                         download_name="video.mp4")
+
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        return "Не удалось скачать видео. Проверьте ссылку или попробуйте позже."
