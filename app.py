@@ -91,7 +91,7 @@ def process_telegram_update(update):
         if text.startswith("/start"):
             send_message(
                 chat_id,
-                "Привет! 👋 Добро пожаловать в Video Downloader Free!\n\n"
+                "Привет! 👋 Добро пожаловать в Video Downloader Free 2026!\n\n"
                 "Отправь ссылку на видео из TikTok или Instagram, "
                 "и я помогу скачать его бесплатно. 🚀",
                 True
@@ -114,7 +114,7 @@ def process_telegram_update(update):
         if text.startswith("/about") or text == "ℹ️ О боте":
             send_message(
                 chat_id,
-                "ℹ️ Video Downloader Free\n\n"
+                "ℹ️ Video Downloader Free 2026\n\n"
                 "Бесплатный бот для скачивания видео "
                 "из TikTok и Instagram.\n\n"
                 "Просто отправь ссылку на видео!",
@@ -184,22 +184,59 @@ def home():
     <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Video Downloader Free</title>
+    <title>Video Downloader Free 2026</title>
     <style>
-    body {background:#101827;color:white;text-align:center;font-family:Arial;padding:40px 15px}
-    input {padding:15px;width:90%;max-width:400px}
-    button {padding:15px 30px;background:#0284c7;color:white;border:0;margin-top:15px}
+    * {box-sizing:border-box}
+    body {
+        background:linear-gradient(135deg,#101827,#172554);
+        color:white;
+        text-align:center;
+        font-family:Arial,sans-serif;
+        padding:40px 15px;
+        margin:0;
+        min-height:100vh;
+    }
+    .logo {
+        width:180px;
+        height:180px;
+        object-fit:contain;
+        border-radius:50%;
+        margin:10px auto 20px;
+        display:block;
+    }
+    h1 {font-size:28px;margin:10px 0}
+    p {color:#cbd5e1}
+    input {
+        padding:15px;
+        width:90%;
+        max-width:400px;
+        border:0;
+        border-radius:8px;
+        margin-top:15px;
+    }
+    button {
+        padding:15px 30px;
+        background:#0284c7;
+        color:white;
+        border:0;
+        border-radius:8px;
+        margin-top:15px;
+        font-weight:bold;
+        cursor:pointer;
+    }
+    .telegram {margin-top:30px}
     </style>
     </head>
     <body>
-    <h1>Video Downloader Free</h1>
+    <img class="logo" src="/static/logo.png" alt="Video Downloader Free 2026">
+    <h1>Video Downloader Free 2026</h1>
     <p>TikTok • Instagram • YouTube</p>
     <form action="/download" method="POST">
     <input name="url" type="url" placeholder="Вставьте ссылку на видео" required>
     <br>
     <button type="submit">Скачать видео</button>
     </form>
-    <p>Telegram: @VideoDownloaderFree2026Bot</p>
+    <p class="telegram">Telegram: @VideoDownloaderFree2026Bot</p>
     </body>
     </html>
     """
