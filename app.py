@@ -32,8 +32,11 @@ def download():
     url = request.form.get("url", "").strip()
     host = urlparse(url).hostname or ""
 
-    if host not in ("tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"):
-        return "Пока поддерживается только TikTok."
+    if host not in (
+    "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
+    "instagram.com", "www.instagram.com",
+    "youtube.com", "www.youtube.com", "youtu.be", "m.youtube.com"
+):
 
     folder = tempfile.mkdtemp()
 
