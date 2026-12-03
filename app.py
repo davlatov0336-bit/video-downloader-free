@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import requests
 import yt_dlp
-from flask import Flask, request, send_file
+from flask import Flask, request, send_file, abort
 
 app = Flask(__name__)
 
@@ -20,6 +20,7 @@ BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 WEBHOOK_SECRET = hashlib.sha256(TOKEN.encode()).hexdigest()[:40] if TOKEN else ""
 
 SITE_URL = "https://video-downloader-free-3cnn.onrender.com"
+LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
 
 ALLOWED_HOSTS = {
     "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
@@ -35,10 +36,12 @@ MENU = {
     "resize_keyboard": True
 }
 
+
 def valid_url(url):
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     return parsed.scheme in ("http", "https") and host in ALLOWED_HOSTS
+
 
 def telegram_api(method, data=None, files=None):
     return requests.post(
@@ -48,11 +51,13 @@ def telegram_api(method, data=None, files=None):
         timeout=300
     )
 
+
 def send_message(chat_id, message, keyboard=False):
     data = {"chat_id": chat_id, "text": message}
     if keyboard:
         data["reply_markup"] = json.dumps(MENU, ensure_ascii=False)
     return telegram_api("sendMessage", data)
+
 
 def download_video(url, folder, max_size=None):
     options = {
@@ -63,6 +68,7 @@ def download_video(url, folder, max_size=None):
         "no_warnings": True,
         "retries": 2
     }
+
     if max_size:
         options["max_filesize"] = max_size
 
@@ -73,13 +79,16 @@ def download_video(url, folder, max_size=None):
         f for f in os.listdir(folder)
         if os.path.isfile(os.path.join(folder, f))
     ]
+
     if not files:
         raise Exception("Видео не найдено")
 
     return os.path.join(folder, files[0])
 
+
 def process_telegram_update(update):
     message = None
+
     try:
         message = update.get("message") or update.get("edited_message")
         if not message:
@@ -127,6 +136,7 @@ def process_telegram_update(update):
             return
 
         match = re.search(r"https?://\S+", text)
+
         if not match:
             send_message(
                 chat_id,
@@ -136,6 +146,7 @@ def process_telegram_update(update):
             return
 
         url = match.group(0).rstrip(".,!?)]}")
+
         if not valid_url(url):
             send_message(
                 chat_id,
@@ -147,12 +158,14 @@ def process_telegram_update(update):
         send_message(chat_id, "⏳ Скачиваю видео. Подожди немного...")
 
         folder = tempfile.mkdtemp()
+
         try:
             path = download_video(url, folder, 49 * 1024 * 1024)
 
             with open(path, "rb") as video:
                 method = "sendVideo" if path.lower().endswith(".mp4") else "sendDocument"
                 file_key = "video" if method == "sendVideo" else "document"
+
                 result = telegram_api(
                     method,
                     data={"chat_id": chat_id},
@@ -161,11 +174,13 @@ def process_telegram_update(update):
 
             if not result.ok or not result.json().get("ok"):
                 send_message(chat_id, "Не удалось отправить файл. Попробуй другое видео.")
+
         finally:
             shutil.rmtree(folder, ignore_errors=True)
 
     except Exception as error:
         print("TELEGRAM ERROR:", repr(error))
+
         if message:
             try:
                 send_message(
@@ -176,6 +191,7 @@ def process_telegram_update(update):
             except Exception:
                 pass
 
+
 @app.route("/", methods=["GET"])
 def home():
     return """
@@ -185,8 +201,10 @@ def home():
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Video Downloader Free 2026</title>
+
     <style>
     * {box-sizing:border-box}
+
     body {
         background:linear-gradient(135deg,#101827,#172554);
         color:white;
@@ -196,6 +214,7 @@ def home():
         margin:0;
         min-height:100vh;
     }
+
     .logo {
         width:180px;
         height:180px;
@@ -204,8 +223,16 @@ def home():
         margin:10px auto 20px;
         display:block;
     }
-    h1 {font-size:28px;margin:10px 0}
-    p {color:#cbd5e1}
+
+    h1 {
+        font-size:28px;
+        margin:10px 0;
+    }
+
+    p {
+        color:#cbd5e1;
+    }
+
     input {
         padding:15px;
         width:90%;
@@ -214,6 +241,7 @@ def home():
         border-radius:8px;
         margin-top:15px;
     }
+
     button {
         padding:15px 30px;
         background:#0284c7;
@@ -224,45 +252,67 @@ def home():
         font-weight:bold;
         cursor:pointer;
     }
-    .telegram {margin-top:30px}
+
+    .telegram {
+        margin-top:30px;
+    }
     </style>
     </head>
+
     <body>
-    <img class="logo" src="/static/logo.png" alt="Video Downloader Free 2026">
+    <img class="logo" src="/logo.png" alt="Video Downloader Free 2026">
+
     <h1>Video Downloader Free 2026</h1>
     <p>TikTok • Instagram • YouTube</p>
+
     <form action="/download" method="POST">
     <input name="url" type="url" placeholder="Вставьте ссылку на видео" required>
     <br>
     <button type="submit">Скачать видео</button>
     </form>
+
     <p class="telegram">Telegram: @VideoDownloaderFree2026Bot</p>
     </body>
     </html>
     """
 
+
+@app.route("/logo.png")
+def logo():
+    if not os.path.isfile(LOGO_PATH):
+        abort(404)
+    return send_file(LOGO_PATH, mimetype="image/png")
+
+
 @app.route("/download", methods=["POST"])
 def download():
     url = request.form.get("url", "").strip()
+
     if not valid_url(url):
         return "Неподдерживаемая ссылка."
 
     folder = tempfile.mkdtemp()
+
     try:
         path = download_video(url, folder, 100 * 1024 * 1024)
+
         response = send_file(
             path,
             as_attachment=True,
             download_name=os.path.basename(path)
         )
+
         response.call_on_close(
             lambda: shutil.rmtree(folder, ignore_errors=True)
         )
+
         return response
+
     except Exception as error:
         print("WEBSITE DOWNLOAD ERROR:", repr(error))
         shutil.rmtree(folder, ignore_errors=True)
         return "Не удалось скачать видео. Попробуйте другую публичную ссылку."
+
 
 @app.route("/telegram-webhook", methods=["POST"])
 def telegram_webhook():
@@ -272,10 +322,12 @@ def telegram_webhook():
     supplied = request.headers.get(
         "X-Telegram-Bot-Api-Secret-Token", ""
     )
+
     if supplied != WEBHOOK_SECRET:
         return "Forbidden", 403
 
     update = request.get_json(silent=True) or {}
+
     threading.Thread(
         target=process_telegram_update,
         args=(update,),
@@ -283,6 +335,7 @@ def telegram_webhook():
     ).start()
 
     return "OK", 200
+
 
 def register_webhook():
     if not TOKEN or not BASE_URL:
@@ -305,8 +358,10 @@ def register_webhook():
     try:
         with urllib.request.urlopen(req, timeout=20) as response:
             print("TELEGRAM WEBHOOK:", response.read().decode())
+
     except Exception as error:
         print("WEBHOOK SETUP ERROR:", repr(error))
+
 
 register_webhook()
 
