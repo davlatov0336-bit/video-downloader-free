@@ -1,27 +1,43 @@
 from flask import Flask, request, send_file
+from urllib.parse import urlparse
 import yt_dlp
 import tempfile
 import shutil
 import os
-from urllib.parse import urlparse
-from flask import after_this_request
 
 app = Flask(__name__)
 
-@app.route("/")
+ALLOWED_HOSTS = {
+    "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
+    "instagram.com", "www.instagram.com",
+    "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"
+}
+
+@app.route("/", methods=["GET"])
 def home():
     return """
+    <!DOCTYPE html>
     <html lang="ru">
+    <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Video Downloader Free</title>
-    <body style="background:#101827;color:white;text-align:center;font-family:Arial;padding:40px">
+    <style>
+    body {background:#101827;color:white;text-align:center;
+    font-family:Arial;padding:40px}
+    input {padding:15px;width:90%;max-width:400px}
+    button {padding:15px 30px;background:#0284c7;
+    color:white;border:0;margin-top:15px}
+    </style>
+    </head>
+    <body>
     <h1>Video Downloader Free</h1>
-    <p>TikTok, Instagram и YouTube</p>
+    <p>TikTok • Instagram • YouTube</p>
     <form action="/download" method="POST">
-    <input name="url" type="url" placeholder="Вставьте ссылку" required style="padding:15px;width:90%;max-width:400px">
-    <br><br>
-    <button style="padding:15px 30px">Скачать видео</button>
+    <input name="url" type="url"
+    placeholder="Вставьте ссылку на видео" required>
+    <br>
+    <button type="submit">Скачать видео</button>
     </form>
     </body>
     </html>
@@ -30,13 +46,11 @@ def home():
 @app.route("/download", methods=["POST"])
 def download():
     url = request.form.get("url", "").strip()
-    host = urlparse(url).hostname or ""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
 
-    if host not in (
-    "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
-    "instagram.com", "www.instagram.com",
-    "youtube.com", "www.youtube.com", "youtu.be", "m.youtube.com"
-):
+    if parsed.scheme not in ("http", "https") or host not in ALLOWED_HOSTS:
+        return "Неподдерживаемая ссылка."
 
     folder = tempfile.mkdtemp()
 
@@ -45,24 +59,39 @@ def download():
             "format": "best[ext=mp4]/best",
             "outtmpl": os.path.join(folder, "video.%(ext)s"),
             "noplaylist": True,
-            "max_filesize": 100 * 1024 * 1024
+            "max_filesize": 100 * 1024 * 1024,
+            "quiet": True,
+            "no_warnings": True
         }
 
         with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=True)
-            path = ydl.prepare_filename(info)
+            ydl.download([url])
 
-        if not os.path.exists(path):
-            raise Exception("Файл не найден")
+        files = [
+            f for f in os.listdir(folder)
+            if os.path.isfile(os.path.join(folder, f))
+        ]
 
-        @after_this_request
-        def cleanup(response):
-            response.call_on_close(lambda: shutil.rmtree(folder, ignore_errors=True))
-            return response
+        if not files:
+            raise Exception("Видео не найдено")
 
-        return send_file(path, as_attachment=True,
-                         download_name="video.mp4")
+        path = os.path.join(folder, files[0])
+
+        response = send_file(
+            path,
+            as_attachment=True,
+            download_name=files[0]
+        )
+
+        response.call_on_close(
+            lambda: shutil.rmtree(folder, ignore_errors=True)
+        )
+
+        return response
 
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
-        return "Не удалось скачать видео. Проверьте ссылку или попробуйте позже."
+        return "Не удалось скачать видео. Попробуйте другую публичную ссылку."
+
+if __name__ == "__main__":
+    app.run()
