@@ -1,4 +1,3 @@
-
 import os
 import re
 import json
@@ -9,6 +8,7 @@ import threading
 import urllib.request
 from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 import yt_dlp
@@ -23,7 +23,6 @@ WEBHOOK_SECRET = hashlib.sha256(TOKEN.encode()).hexdigest()[:40] if TOKEN else "
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
 SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-
 db = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
 
 SITE_URL = "https://video-downloader-free-3cnn.onrender.com"
@@ -32,6 +31,9 @@ LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
 FREE_LIMIT = 5
 PREMIUM_PRICE = 499
 PREMIUM_DAYS = 30
+ADMIN_ID = 6862811936
+SUPPORT_USERNAME = "Subhiddin033"
+SUPPORT_URL = f"https://t.me/{SUPPORT_USERNAME}"
 
 ALLOWED_HOSTS = {
     "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
@@ -42,16 +44,20 @@ ALLOWED_HOSTS = {
 MENU = {
     "keyboard": [
         [{"text": "📖 Как пользоваться"}, {"text": "🌐 Наш сайт"}],
-        [{"text": "⭐ Premium"}, {"text": "ℹ️ О боте"}]
+        [{"text": "⭐ Premium"}, {"text": "👥 Пользователи"}],
+        [{"text": "🆘 Помощь"}, {"text": "ℹ️ О боте"}]
     ],
     "resize_keyboard": True
 }
 
 
 def valid_url(url):
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    return parsed.scheme in ("http", "https") and host in ALLOWED_HOSTS
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme in ("http", "https") and host in ALLOWED_HOSTS
+    except Exception:
+        return False
 
 
 def telegram_api(method, data=None, files=None):
@@ -63,10 +69,12 @@ def telegram_api(method, data=None, files=None):
     )
 
 
-def send_message(chat_id, message, keyboard=False):
+def send_message(chat_id, message, keyboard=False, reply_markup=None):
     data = {"chat_id": chat_id, "text": message}
     if keyboard:
         data["reply_markup"] = json.dumps(MENU, ensure_ascii=False)
+    elif reply_markup is not None:
+        data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
     return telegram_api("sendMessage", data)
 
 
@@ -82,6 +90,13 @@ def register_user(user):
     }, on_conflict="telegram_id").execute()
 
 
+def get_user_count():
+    if not db:
+        raise Exception("База данных не подключена")
+    result = db.table("users").select("telegram_id", count="exact").limit(1).execute()
+    return result.count or 0
+
+
 def download_video(url, folder, max_size=None):
     options = {
         "format": "best[ext=mp4]/best",
@@ -89,7 +104,9 @@ def download_video(url, folder, max_size=None):
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "retries": 2
+        "retries": 2,
+        "fragment_retries": 2,
+        "socket_timeout": 30
     }
 
     if max_size:
@@ -102,7 +119,6 @@ def download_video(url, folder, max_size=None):
         f for f in os.listdir(folder)
         if os.path.isfile(os.path.join(folder, f))
     ]
-
     if not files:
         raise Exception("Видео не найдено")
 
@@ -112,12 +128,10 @@ def download_video(url, folder, max_size=None):
 def reserve_download(user_id):
     if not db:
         raise Exception("База данных не подключена")
-
     result = db.rpc(
         "reserve_download",
         {"p_telegram_id": user_id}
     ).execute()
-
     return result.data
 
 
@@ -125,16 +139,16 @@ def refund_download(user_id, usage_date):
     if db and usage_date:
         db.rpc(
             "refund_download",
-            {
-                "p_telegram_id": user_id,
-                "p_usage_date": usage_date
-            }
+            {"p_telegram_id": user_id, "p_usage_date": usage_date}
         ).execute()
 
 
 def send_premium_invoice(chat_id, user_id):
-    payload = f"premium30:{user_id}"
+    if not user_id:
+        send_message(chat_id, "Не удалось определить пользователя. Нажми /start.")
+        return
 
+    payload = f"premium30:{user_id}"
     response = telegram_api("sendInvoice", {
         "chat_id": chat_id,
         "title": "Video Downloader Premium",
@@ -165,19 +179,19 @@ def handle_pre_checkout(query):
         and query.get("total_amount") == PREMIUM_PRICE
     )
 
-    telegram_api("answerPreCheckoutQuery", {
-        "pre_checkout_query_id": query_id,
-        "ok": str(valid).lower(),
-        **({} if valid else {
-            "error_message": "Счёт недействителен. Создай новый счёт."
-        })
-    })
+    data = {"pre_checkout_query_id": query_id, "ok": valid}
+    if not valid:
+        data["error_message"] = "Счёт недействителен. Создай новый счёт."
+    response = telegram_api("answerPreCheckoutQuery", data)
+    if not response.ok:
+        print("PRE-CHECKOUT ERROR:", response.text)
 
 
 def handle_successful_payment(message):
     user = message.get("from", {})
     user_id = user.get("id")
     payment = message.get("successful_payment", {})
+    chat_id = message["chat"]["id"]
 
     if not user_id:
         return
@@ -187,68 +201,113 @@ def handle_successful_payment(message):
         or payment.get("total_amount") != PREMIUM_PRICE
         or payment.get("invoice_payload") != f"premium30:{user_id}"
     ):
-        send_message(message["chat"]["id"], "Не удалось проверить платёж. Обратись в поддержку.")
+        send_message(chat_id, "Не удалось проверить платёж. Обратись в поддержку.")
         return
 
     try:
         register_user(user)
+        result = db.rpc(
+            "activate_premium_payment",
+            {
+                "p_telegram_id": user_id,
+                "p_charge_id": payment["telegram_payment_charge_id"],
+                "p_amount": payment["total_amount"],
+                "p_currency": payment["currency"]
+            }
+        ).execute()
 
-        charge_id = payment["telegram_payment_charge_id"]
+        data = result.data
+        if isinstance(data, list):
+            data = data[0] if data else {}
 
-        db.table("payments").insert({
-            "telegram_id": user_id,
-            "telegram_payment_charge_id": charge_id,
-            "amount": payment["total_amount"],
-            "currency": payment["currency"]
-        }).execute()
-
-        current = db.table("users").select(
-            "premium_until"
-        ).eq("telegram_id", user_id).single().execute()
-
-        now = datetime.now(timezone.utc)
-        old_expiry = current.data.get("premium_until")
-
-        if old_expiry:
-            expiry = datetime.fromisoformat(
-                old_expiry.replace("Z", "+00:00")
+        if not data or not data.get("activated"):
+            send_message(
+                chat_id,
+                "Этот платёж уже обработан. Повторная активация не требуется.",
+                True
             )
-        else:
-            expiry = now
+            return
 
-        if expiry < now:
-            expiry = now
-
-        new_expiry = expiry + timedelta(days=PREMIUM_DAYS)
-
-        db.table("users").update({
-            "premium_until": new_expiry.isoformat()
-        }).eq("telegram_id", user_id).execute()
-
+        expiry = data.get("premium_until", "")
         send_message(
-            message["chat"]["id"],
+            chat_id,
             "🎉 Оплата успешно получена!\n\n"
             "⭐ Premium активирован на 30 дней.\n"
-            "Теперь у тебя безлимитные скачивания!",
+            "Безлимитные скачивания доступны!\n\n"
+            f"Дата окончания: {expiry}",
             True
         )
-
     except Exception as error:
         print("PAYMENT PROCESSING ERROR:", repr(error))
         send_message(
-            message["chat"]["id"],
-            "Платёж получен, но возникла ошибка активации. "
-            "Не оплачивай повторно. Обратись в поддержку."
+            chat_id,
+            "⚠️ Платёж получен, но активация не завершена. "
+            "Не оплачивай повторно. Напиши в поддержку: "
+            f"@{SUPPORT_USERNAME}"
         )
 
 
-def process_telegram_update(update):
-    message = update.get("message") or update.get("edited_message")
+def send_admin_stats(chat_id):
+    if not db:
+        send_message(chat_id, "База данных временно недоступна.")
+        return
 
+    try:
+        now = datetime.now(timezone.utc)
+        local_now = now.astimezone(ZoneInfo("Asia/Dushanbe"))
+        local_midnight = local_now.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).astimezone(timezone.utc)
+
+        users_result = db.table("users").select(
+            "telegram_id", count="exact"
+        ).limit(1).execute()
+        users_total = users_result.count or 0
+
+        new_users_result = db.table("users").select(
+            "telegram_id", count="exact"
+        ).gte("created_at", local_midnight.isoformat()).limit(1).execute()
+        new_users = new_users_result.count or 0
+
+        downloads_result = db.table("download_events").select(
+            "id", count="exact"
+        ).limit(1).execute()
+        downloads_total = downloads_result.count or 0
+
+        premium_result = db.table("users").select(
+            "telegram_id", count="exact"
+        ).gt("premium_until", now.isoformat()).limit(1).execute()
+        premium_active = premium_result.count or 0
+
+        payments_result = db.table("payments").select(
+            "amount", count="exact"
+        ).execute()
+        payments = payments_result.data or []
+        payments_count = payments_result.count or len(payments)
+        stars_total = sum(int(item.get("amount", 0)) for item in payments)
+
+        send_message(
+            chat_id,
+            "📊 Статистика Video Downloader Free 2026\n\n"
+            f"👥 Всего пользователей: {users_total}\n"
+            f"🆕 Новых сегодня: {new_users}\n"
+            f"⬇️ Всего скачиваний: {downloads_total}\n"
+            f"⭐ Активных Premium: {premium_active}\n"
+            f"💳 Успешных платежей: {payments_count}\n"
+            f"🌟 Получено Stars: {stars_total}",
+            True
+        )
+    except Exception as error:
+        print("STATS ERROR:", repr(error))
+        send_message(chat_id, "Не удалось получить статистику. Проверь логи Render.")
+
+
+def process_telegram_update(update):
     if update.get("pre_checkout_query"):
         handle_pre_checkout(update["pre_checkout_query"])
         return
 
+    message = update.get("message") or update.get("edited_message")
     if not message:
         return
 
@@ -266,12 +325,20 @@ def process_telegram_update(update):
             register_user(user)
 
         if text.startswith("/start"):
+            try:
+                total_users = get_user_count()
+                count_text = f"\n👥 Уже с нами: {total_users} пользователей!"
+            except Exception as stats_error:
+                print("PUBLIC USER COUNT ERROR:", repr(stats_error))
+                count_text = ""
+
             send_message(
                 chat_id,
                 "Привет! 👋 Добро пожаловать в Video Downloader Free 2026!\n\n"
                 "Отправь публичную ссылку на видео из TikTok или Instagram.\n\n"
                 "🎁 Бесплатно: 5 скачиваний в сутки.\n"
-                "⭐ Premium: безлимит на 30 дней за 499 Stars.",
+                "⭐ Premium: безлимит на 30 дней за 499 Stars."
+                + count_text,
                 True
             )
             return
@@ -289,13 +356,50 @@ def process_telegram_update(update):
             )
             return
 
+        if text == "🆘 Помощь":
+            send_message(
+                chat_id,
+                "🆘 Нужна помощь?\n\n"
+                "Нажми кнопку ниже, чтобы написать администратору напрямую.",
+                reply_markup={
+                    "inline_keyboard": [[
+                        {"text": "✉️ Написать в поддержку", "url": SUPPORT_URL}
+                    ]]
+                }
+            )
+            return
+
+        if text == "👥 Пользователи":
+            total_users = get_user_count()
+            send_message(
+                chat_id,
+                f"👥 Наше сообщество растёт!\n\n"
+                f"Сейчас ботом пользуются {total_users} пользователей. 🎉",
+                True
+            )
+            return
+
+        if text.startswith("/stats"):
+            if user_id != ADMIN_ID:
+                send_message(chat_id, "⛔ Эта команда доступна только администратору.")
+                return
+            send_admin_stats(chat_id)
+            return
+
         if text.startswith("/about") or text == "ℹ️ О боте":
+            try:
+                total_users = get_user_count()
+                count_text = f"\n👥 Пользователей: {total_users}"
+            except Exception:
+                count_text = ""
+
             send_message(
                 chat_id,
                 "ℹ️ Video Downloader Free 2026\n\n"
                 "Бот для скачивания публичных видео.\n"
                 "Бесплатно — 5 скачиваний в сутки.\n"
-                "Premium — 499 Stars за 30 дней без ограничений.",
+                "Premium — 499 Stars за 30 дней без ограничений."
+                + count_text,
                 True
             )
             return
@@ -309,7 +413,6 @@ def process_telegram_update(update):
             return
 
         match = re.search(r"https?://\S+", text)
-
         if not match:
             send_message(
                 chat_id,
@@ -319,7 +422,6 @@ def process_telegram_update(update):
             return
 
         url = match.group(0).rstrip(".,!?)]}")
-
         if not valid_url(url):
             send_message(
                 chat_id,
@@ -333,7 +435,6 @@ def process_telegram_update(update):
             return
 
         quota = reserve_download(user_id)
-
         if not quota.get("allowed"):
             send_message(
                 chat_id,
@@ -346,18 +447,14 @@ def process_telegram_update(update):
 
         usage_date = quota.get("usage_date")
         premium = quota.get("premium", False)
-
         send_message(chat_id, "⏳ Скачиваю видео. Подожди немного...")
 
         folder = tempfile.mkdtemp()
-
         try:
             path = download_video(url, folder, 49 * 1024 * 1024)
-
             with open(path, "rb") as video:
                 method = "sendVideo" if path.lower().endswith(".mp4") else "sendDocument"
                 file_key = "video" if method == "sendVideo" else "document"
-
                 result = telegram_api(
                     method,
                     data={"chat_id": chat_id},
@@ -381,18 +478,15 @@ def process_telegram_update(update):
                     chat_id,
                     f"🎁 Осталось бесплатных скачиваний сегодня: {quota.get('remaining', 0)}"
                 )
-
         except Exception:
             if not premium:
                 refund_download(user_id, usage_date)
             raise
-
         finally:
             shutil.rmtree(folder, ignore_errors=True)
 
     except Exception as error:
         print("TELEGRAM ERROR:", repr(error))
-
         try:
             send_message(
                 chat_id,
@@ -416,40 +510,22 @@ def home():
     * {box-sizing:border-box}
     body {
         background:linear-gradient(135deg,#101827,#172554);
-        color:white;
-        text-align:center;
-        font-family:Arial,sans-serif;
-        padding:40px 15px;
-        margin:0;
-        min-height:100vh;
+        color:white;text-align:center;font-family:Arial,sans-serif;
+        padding:40px 15px;margin:0;min-height:100vh;
     }
     .logo {
-        width:180px;
-        height:180px;
-        object-fit:contain;
-        border-radius:50%;
-        margin:10px auto 20px;
-        display:block;
+        width:180px;height:180px;object-fit:contain;border-radius:50%;
+        margin:10px auto 20px;display:block;
     }
     h1 {font-size:28px;margin:10px 0}
     p {color:#cbd5e1}
     input {
-        padding:15px;
-        width:90%;
-        max-width:400px;
-        border:0;
-        border-radius:8px;
-        margin-top:15px;
+        padding:15px;width:90%;max-width:400px;border:0;
+        border-radius:8px;margin-top:15px;
     }
     button {
-        padding:15px 30px;
-        background:#0284c7;
-        color:white;
-        border:0;
-        border-radius:8px;
-        margin-top:15px;
-        font-weight:bold;
-        cursor:pointer;
+        padding:15px 30px;background:#0284c7;color:white;border:0;
+        border-radius:8px;margin-top:15px;font-weight:bold;cursor:pointer;
     }
     .telegram {margin-top:30px}
     </style>
@@ -460,8 +536,7 @@ def home():
     <p>TikTok • Instagram • YouTube</p>
     <form action="/download" method="POST">
     <input name="url" type="url" placeholder="Вставьте ссылку на видео" required>
-    <br>
-    <button type="submit">Скачать видео</button>
+    <br><button type="submit">Скачать видео</button>
     </form>
     <p class="telegram">Telegram: @VideoDownloaderFree2026Bot</p>
     </body>
@@ -479,27 +554,21 @@ def logo():
 @app.route("/download", methods=["POST"])
 def download():
     url = request.form.get("url", "").strip()
-
     if not valid_url(url):
         return "Неподдерживаемая ссылка."
 
     folder = tempfile.mkdtemp()
-
     try:
         path = download_video(url, folder, 100 * 1024 * 1024)
-
         response = send_file(
             path,
             as_attachment=True,
             download_name=os.path.basename(path)
         )
-
         response.call_on_close(
             lambda: shutil.rmtree(folder, ignore_errors=True)
         )
-
         return response
-
     except Exception as error:
         print("WEBSITE DOWNLOAD ERROR:", repr(error))
         shutil.rmtree(folder, ignore_errors=True)
@@ -511,21 +580,16 @@ def telegram_webhook():
     if not WEBHOOK_SECRET:
         return "Bot token missing", 503
 
-    supplied = request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token", ""
-    )
-
+    supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
     if supplied != WEBHOOK_SECRET:
         return "Forbidden", 403
 
     update = request.get_json(silent=True) or {}
-
     threading.Thread(
         target=process_telegram_update,
         args=(update,),
         daemon=True
     ).start()
-
     return "OK", 200
 
 
@@ -546,7 +610,6 @@ def register_webhook():
         headers={"Content-Type": "application/json"},
         method="POST"
     )
-
     try:
         with urllib.request.urlopen(req, timeout=20) as response:
             print("TELEGRAM WEBHOOK:", response.read().decode())
@@ -558,4 +621,3 @@ register_webhook()
 
 if __name__ == "__main__":
     app.run()
-                 
