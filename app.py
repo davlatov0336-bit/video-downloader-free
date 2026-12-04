@@ -7,7 +7,7 @@ import shutil
 import threading
 import urllib.request
 from urllib.parse import urlparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -34,6 +34,15 @@ PREMIUM_DAYS = 30
 ADMIN_ID = 6862811936
 SUPPORT_USERNAME = "Subhiddin033"
 SUPPORT_URL = f"https://t.me/{SUPPORT_USERNAME}"
+
+# Desktop browser User-Agent. TikTok sometimes rejects requests that look
+# like automated Python clients. This header can help, but cannot bypass
+# restrictions or blocks applied to the Render server IP.
+DESKTOP_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/140.0.0.0 Safari/537.36"
+)
 
 ALLOWED_HOSTS = {
     "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
@@ -81,7 +90,6 @@ def send_message(chat_id, message, keyboard=False, reply_markup=None):
 def register_user(user):
     if not db:
         raise Exception("Supabase не настроен")
-
     db.table("users").upsert({
         "telegram_id": user["id"],
         "username": user.get("username"),
@@ -93,36 +101,60 @@ def register_user(user):
 def get_user_count():
     if not db:
         raise Exception("База данных не подключена")
-    result = db.table("users").select("telegram_id", count="exact").limit(1).execute()
+    result = db.table("users").select(
+        "telegram_id", count="exact"
+    ).limit(1).execute()
     return result.count or 0
 
 
 def download_video(url, folder, max_size=None):
+    # First attempt uses a normal browser User-Agent.
     options = {
         "format": "best[ext=mp4]/best",
         "outtmpl": os.path.join(folder, "video.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "retries": 2,
-        "fragment_retries": 2,
-        "socket_timeout": 30
+        "retries": 3,
+        "fragment_retries": 3,
+        "extractor_retries": 3,
+        "socket_timeout": 40,
+        "http_headers": {
+            "User-Agent": DESKTOP_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9"
+        }
     }
 
     if max_size:
         options["max_filesize"] = max_size
 
-    with yt_dlp.YoutubeDL(options) as ydl:
-        ydl.download([url])
-
-    files = [
-        f for f in os.listdir(folder)
-        if os.path.isfile(os.path.join(folder, f))
-    ]
-    if not files:
-        raise Exception("Видео не найдено")
-
-    return os.path.join(folder, files[0])
+    # TikTok may return an interstitial or challenge page from some server IPs.
+    # Retry once with a fresh downloader session before reporting a failure.
+    last_error = None
+    for attempt in range(2):
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                ydl.download([url])
+            downloaded = [
+                f for f in os.listdir(folder)
+                if os.path.isfile(os.path.join(folder, f))
+                and not f.endswith((".part", ".ytdl"))
+            ]
+            if downloaded:
+                return os.path.join(folder, downloaded[0])
+            raise Exception("Видео не найдено")
+        except Exception as error:
+            last_error = error
+            if attempt == 0:
+                for name in os.listdir(folder):
+                    path = os.path.join(folder, name)
+                    try:
+                        if os.path.isfile(path):
+                            os.remove(path)
+                    except OSError:
+                        pass
+    raise last_error
 
 
 def reserve_download(user_id):
@@ -147,7 +179,6 @@ def send_premium_invoice(chat_id, user_id):
     if not user_id:
         send_message(chat_id, "Не удалось определить пользователя. Нажми /start.")
         return
-
     payload = f"premium30:{user_id}"
     response = telegram_api("sendInvoice", {
         "chat_id": chat_id,
@@ -161,7 +192,6 @@ def send_premium_invoice(chat_id, user_id):
         ]),
         "start_parameter": "premium30"
     })
-
     if not response.ok or not response.json().get("ok"):
         print("INVOICE ERROR:", response.text)
         send_message(chat_id, "Не удалось создать счёт. Попробуй позже.")
@@ -171,15 +201,13 @@ def handle_pre_checkout(query):
     query_id = query["id"]
     user_id = query.get("from", {}).get("id")
     payload = query.get("invoice_payload", "")
-
     valid = (
         user_id is not None
         and payload == f"premium30:{user_id}"
         and query.get("currency") == "XTR"
         and query.get("total_amount") == PREMIUM_PRICE
     )
-
-    data = {"pre_checkout_query_id": query_id, "ok": valid}
+    data = {"pre_checkout_query_id": query_id, "ok": str(valid).lower()}
     if not valid:
         data["error_message"] = "Счёт недействителен. Создай новый счёт."
     response = telegram_api("answerPreCheckoutQuery", data)
@@ -219,7 +247,6 @@ def handle_successful_payment(message):
         data = result.data
         if isinstance(data, list):
             data = data[0] if data else {}
-
         if not data or not data.get("activated"):
             send_message(
                 chat_id,
@@ -373,7 +400,7 @@ def process_telegram_update(update):
             total_users = get_user_count()
             send_message(
                 chat_id,
-                f"👥 Наше сообщество растёт!\n\n"
+                "👥 Наше сообщество растёт!\n\n"
                 f"Сейчас ботом пользуются {total_users} пользователей. 🎉",
                 True
             )
@@ -448,8 +475,8 @@ def process_telegram_update(update):
         usage_date = quota.get("usage_date")
         premium = quota.get("premium", False)
         send_message(chat_id, "⏳ Скачиваю видео. Подожди немного...")
-
         folder = tempfile.mkdtemp()
+
         try:
             path = download_video(url, folder, 49 * 1024 * 1024)
             with open(path, "rb") as video:
@@ -585,39 +612,4 @@ def telegram_webhook():
         return "Forbidden", 403
 
     update = request.get_json(silent=True) or {}
-    threading.Thread(
-        target=process_telegram_update,
-        args=(update,),
-        daemon=True
-    ).start()
-    return "OK", 200
-
-
-def register_webhook():
-    if not TOKEN or not BASE_URL:
-        print("Webhook not configured")
-        return
-
-    payload = json.dumps({
-        "url": BASE_URL + "/telegram-webhook",
-        "secret_token": WEBHOOK_SECRET,
-        "allowed_updates": ["message", "pre_checkout_query"]
-    }).encode()
-
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{TOKEN}/setWebhook",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as response:
-            print("TELEGRAM WEBHOOK:", response.read().decode())
-    except Exception as error:
-        print("WEBHOOK SETUP ERROR:", repr(error))
-
-
-register_webhook()
-
-if __name__ == "__main__":
-    app.run()
+    threading.Thre
